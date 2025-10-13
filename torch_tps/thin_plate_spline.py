@@ -75,6 +75,12 @@ class ThinPlateSpline:
     The first row enforces f(X) = Y and the second adds orthogonality constraints.
     The system can be relaxed when \\alpha != 0, then one can show that same system can be solved
     by simply replacing K(X) by K(X) + alpha I.
+    
+    Per-axis regularization:
+    ------------------------
+    When alpha is provided as a per-axis vector, the regularization is weighted by the variance
+    of each axis in the training data. This approximates per-axis regularization for the 
+    isotropic RBF by giving more weight to axes with higher variance.
 
     To transform X', one can simply apply the learned parameters P = (W, C) with
     Y' = f(X') = X'_p C + K(X') W
@@ -85,7 +91,10 @@ class ThinPlateSpline:
     Y \\in R^{(n + d_p) x v}
 
     Attrs:
-        alpha (float): Regularization parameter
+        alpha (float or torch.Tensor): Regularization parameter
+            - If float: Applied uniformly to all dimensions
+            - If torch.Tensor of shape (d,): Per-axis regularization values
+            - If torch.Tensor of shape (1,): Broadcast to all dimensions
             Default: 0.0 (The mapping will enforce f(X) = Y)
         order (int): Order of the spline (minimizes the squared norm of the order-th derivatives)
             Default: 2 (Suited for TPS interpolation)
@@ -111,6 +120,7 @@ class ThinPlateSpline:
 
         self.parameters = torch.tensor([], dtype=torch.float32)
         self.control_points = torch.tensor([], dtype=torch.float32)
+        self._alpha_per_axis = None  # Will be set during fit
 
     def fit(self, X: torch.Tensor, Y: torch.Tensor) -> ThinPlateSpline:
         """Learn the non-linear elastic mapping f that matches Y given X
@@ -132,8 +142,11 @@ class ThinPlateSpline:
         Y = _ensure_2d(Y)
         assert X.shape[0] == Y.shape[0]
 
-        n, _ = X.shape  # (n, d)
+        n, d = X.shape  # (n, d)
         self.control_points = X
+
+        # Validate and process alpha parameter
+        self._alpha_per_axis = self._process_alpha_parameter(self.alpha, d)
 
         # Compute radial distances
         phi = self._radial_distance(X)  # (n, n) (phi = K(X))
@@ -141,13 +154,16 @@ class ThinPlateSpline:
         # Polynomial expansion
         X_p = self._polynomial_features.fit(X).transform(X)  # (n, d_p)
 
+        # Compute per-axis regularization weights
+        alpha_reg = self._compute_per_axis_regularization(X)
+
         # Assemble system A P = B
-        # A = |K + alpha I, X_p|
+        # A = |K + alpha_reg, X_p|
         #     |     X_p.T ,  0 |
         A = torch.vstack(  # ((n + d_p), (n + d_p))
             [
                 torch.hstack(  # (n, (n + d_p))
-                    [phi + self.alpha * torch.eye(n, dtype=X.dtype, device=self.device), X_p]
+                    [phi + alpha_reg, X_p]
                 ),
                 torch.hstack(  # (d_p, (n + d_p))
                     [X_p.T, self.eps * torch.eye(X_p.shape[1], dtype=X.dtype, device=self.device)]
@@ -223,6 +239,61 @@ class ThinPlateSpline:
         # Even
         dist[dist == 0] = 1  # phi(r) = r^power log(r) ->  (phi(0) = 0)
         return dist**power * torch.log(dist)
+
+    def _process_alpha_parameter(self, alpha, d: int) -> torch.Tensor:
+        """Process alpha parameter to handle both scalar and per-axis values
+        
+        Args:
+            alpha: Either a scalar (float) or per-axis values (tensor of shape (d,))
+            d: Number of input dimensions
+            
+        Returns:
+            torch.Tensor: Per-axis alpha values of shape (d,)
+        """
+        if isinstance(alpha, (int, float)):
+            # Scalar alpha - apply uniformly to all dimensions
+            return torch.full((d,), float(alpha), dtype=torch.float32, device=self.device)
+        elif isinstance(alpha, torch.Tensor):
+            if alpha.shape == (d,):
+                return alpha.to(self.device)
+            elif alpha.shape == (1,):
+                return torch.full((d,), float(alpha.item()), dtype=torch.float32, device=self.device)
+            else:
+                raise ValueError(f"Alpha tensor must have shape ({d},) or (1,), got {alpha.shape}")
+        else:
+            raise ValueError("Alpha must be a scalar or tensor")
+
+    def _compute_per_axis_regularization(self, X: torch.Tensor) -> torch.Tensor:
+        """Compute per-axis regularization matrix
+        
+        For per-axis alpha, we compute a weighted regularization where each control point
+        gets a regularization weight based on the variance of each axis in the dataset.
+        This approximates per-axis regularization for the isotropic RBF.
+        
+        Args:
+            X: Control points of shape (n, d)
+            
+        Returns:
+            torch.Tensor: Regularization matrix of shape (n, n)
+        """
+        n, d = X.shape
+        
+        if torch.all(self._alpha_per_axis == self._alpha_per_axis[0]):
+            # All alpha values are the same - use simple diagonal regularization
+            alpha_value = self._alpha_per_axis[0]
+            return alpha_value * torch.eye(n, dtype=X.dtype, device=self.device)
+        
+        # Per-axis regularization: weight by axis variance
+        # Compute variance for each axis
+        axis_var = torch.var(X, dim=0)  # (d,)
+        
+        # Normalize variances to sum to 1
+        axis_weights = axis_var / (axis_var.sum() + 1e-8)  # (d,)
+        
+        # Weight alpha values by axis importance
+        weighted_alpha = (self._alpha_per_axis * axis_weights).sum()  # scalar
+        
+        return weighted_alpha * torch.eye(n, dtype=X.dtype, device=self.device)
 
 
 def _ensure_2d(tensor: torch.Tensor) -> torch.Tensor:
