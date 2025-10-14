@@ -1,0 +1,27 @@
+. ~/.bashrc
+
+if [ "$MOB_INTERACTIVE" != "1" ]; then
+    set -ex
+fi
+
+echo "=== Initializing pixi environment"
+pixi install
+
+echo "=== Activating pixi environment"
+eval "$(pixi shell-hook --frozen)"
+
+export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH
+export LIBRARY_PATH=$CONDA_PREFIX/lib/stubs:$CONDA_PREFIX/lib:$LIBRARY_PATH
+export CXX=gcc
+export CC=gcc
+
+echo "=== Python location:"
+which python
+
+echo "=== Postinstall:"
+test -f ./scripts/postinstall.sh && ./scripts/postinstall.sh || echo "postinstall.sh not found, skipping."
+
+echo "=== Setup ext:"
+links
+
+echo "=== entryrc done"
