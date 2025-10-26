@@ -142,7 +142,7 @@ class ThinPlateSpline:
         self._alpha_per_axis = None  # Will be set during fit
         self._iteration_history = []  # Store iteration info for debugging
 
-    def fit(self, X: torch.Tensor, Y: torch.Tensor) -> ThinPlateSpline:
+    def fit(self, X: torch.Tensor, Y: torch.Tensor, return_outlier_info: bool = False) -> ThinPlateSpline | tuple[ThinPlateSpline, dict]:
         """Learn the non-linear elastic mapping f that matches Y given X
 
         It solves equation (2) to find the spline parameters. If robust_fitting=True,
@@ -153,9 +153,13 @@ class ThinPlateSpline:
                 Shape: (n, d)
             Y (torch.Tensor): Values for these controls points
                 Shape: (n, v)
+            return_outlier_info (bool): If True, returns tuple of (self, outlier_info).
+                If False, returns just self. Default: False
 
         Returns:
-            ThinPlateSpline: self
+            ThinPlateSpline | tuple[ThinPlateSpline, dict]: 
+                - If return_outlier_info=False: self
+                - If return_outlier_info=True: (self, outlier_info_dict)
         """
         X = X.to(self.device)
         Y = Y.to(self.device)
@@ -186,7 +190,12 @@ class ThinPlateSpline:
             self.parameters = self._fit_standard(phi, X_p, alpha_reg, Y)
             
         self._fitted = True
-        return self
+        
+        if return_outlier_info:
+            outlier_info = self._compute_outlier_info(X, Y)
+            return self, outlier_info
+        else:
+            return self
 
     def _fit_standard(self, phi: torch.Tensor, X_p: torch.Tensor, 
                      alpha_reg: torch.Tensor, Y: torch.Tensor) -> torch.Tensor:
@@ -239,16 +248,19 @@ class ThinPlateSpline:
             Y_weighted = W_sqrt * Y  # (n, v)
             
             # Weight the radial basis function matrix
-            phi_weighted = phi * W_sqrt.mean(dim=1, keepdim=True)  # (n, n)
+            # Use mean weight across output dimensions for each data point
+            mean_weights_sqrt = W_sqrt.mean(dim=1, keepdim=True)  # (n, 1)
+            phi_weighted = phi * mean_weights_sqrt  # (n, n)
             
             # Weight the polynomial features
-            X_p_weighted = X_p * W_sqrt.mean(dim=1, keepdim=True)  # (n, d_p)
+            X_p_weighted = X_p * mean_weights_sqrt  # (n, d_p)
             
-            # Assemble weighted system
+            # Assemble weighted system with additional regularization to prevent singularity
+            eps_reg = max(self.eps, 1e-8)  # Ensure minimum regularization
             A_weighted = torch.vstack(
                 [
-                    torch.hstack([phi_weighted + alpha_reg, X_p_weighted]),
-                    torch.hstack([X_p.T, self.eps * torch.eye(d_p, dtype=X_p.dtype, device=self.device)])
+                    torch.hstack([phi_weighted + alpha_reg + eps_reg * torch.eye(n, dtype=X_p.dtype, device=self.device), X_p_weighted]),
+                    torch.hstack([X_p.T, eps_reg * torch.eye(d_p, dtype=X_p.dtype, device=self.device)])
                 ]
             )
             
@@ -471,6 +483,69 @@ class ThinPlateSpline:
         """
         return 1.0 / (1.0 + abs_residuals**2)
 
+    def _compute_outlier_info(self, X: torch.Tensor, Y: torch.Tensor, 
+                             outlier_threshold: float = 0.5) -> dict:
+        """Compute outlier information (internal method used by fit)"""
+        # Compute residuals and weights
+        Y_pred = self.transform(X)
+        residuals = Y - Y_pred
+        weights = self._compute_robust_weights(residuals)
+        
+        # Determine outliers based on weight threshold
+        mean_weights = weights.mean(dim=1)  # Average weight across output dimensions
+        outlier_mask = mean_weights < outlier_threshold
+        outlier_indices = torch.where(outlier_mask)[0].tolist()
+        
+        # Compute statistics
+        weight_stats = {
+            'mean': weights.mean().item(),
+            'std': weights.std().item(),
+            'min': weights.min().item(),
+            'max': weights.max().item(),
+            'median': weights.median().item(),
+            'q25': weights.quantile(0.25).item(),
+            'q75': weights.quantile(0.75).item()
+        }
+        
+        residual_stats = {
+            'mean': residuals.mean().item(),
+            'std': residuals.std().item(),
+            'min': residuals.min().item(),
+            'max': residuals.max().item(),
+            'median': residuals.median().item(),
+            'q25': residuals.quantile(0.25).item(),
+            'q75': residuals.quantile(0.75).item(),
+            'rmse': torch.sqrt(torch.mean(residuals**2)).item()
+        }
+        
+        # Detailed outlier information
+        outlier_info = []
+        for idx in outlier_indices:
+            outlier_data = {
+                'index': idx,
+                'coordinates': X[idx].cpu().numpy().tolist(),
+                'observed_value': Y[idx].cpu().numpy().tolist(),
+                'predicted_value': Y_pred[idx].cpu().numpy().tolist(),
+                'residual': residuals[idx].cpu().numpy().tolist(),
+                'weight': weights[idx].cpu().numpy().tolist(),
+                'mean_weight': mean_weights[idx].item()
+            }
+            outlier_info.append(outlier_data)
+        
+        return {
+            'weights': weights,
+            'residuals': residuals,
+            'outlier_mask': outlier_mask,
+            'outlier_indices': outlier_indices,
+            'outlier_count': len(outlier_indices),
+            'outlier_ratio': len(outlier_indices) / len(X),
+            'weight_stats': weight_stats,
+            'residual_stats': residual_stats,
+            'outlier_info': outlier_info,
+            'threshold_used': outlier_threshold,
+            'loss_function': self.loss_function if self.robust_fitting else 'none'
+        }
+
     def get_iteration_history(self) -> list:
         """Get the history of IRLS iterations
         
@@ -510,6 +585,101 @@ class ThinPlateSpline:
         
         # Compute robust weights
         return self._compute_robust_weights(residuals)
+
+    def get_outlier_analysis(self, X: torch.Tensor, Y: torch.Tensor, 
+                            outlier_threshold: float = 0.5) -> dict:
+        """Get detailed analysis of outliers and weights
+        
+        This method provides comprehensive information about outliers detected
+        by the robust fitting process, including statistics and classifications.
+        
+        Args:
+            X (torch.Tensor): Control points. Shape: (n, d)
+            Y (torch.Tensor): Values. Shape: (n, v)
+            outlier_threshold (float): Weight threshold below which points are 
+                considered outliers. Default: 0.5
+                
+        Returns:
+            dict: Dictionary containing detailed outlier analysis with keys:
+                - 'weights': torch.Tensor of shape (n, v) - robust weights
+                - 'residuals': torch.Tensor of shape (n, v) - residuals
+                - 'outlier_mask': torch.Tensor of shape (n,) - boolean mask for outliers
+                - 'outlier_indices': list of outlier indices
+                - 'outlier_count': int - number of outliers
+                - 'outlier_ratio': float - proportion of outliers
+                - 'weight_stats': dict with weight statistics
+                - 'residual_stats': dict with residual statistics
+                - 'outlier_info': list of dicts with detailed outlier information
+                
+        Raises:
+            AssertionError: If the model hasn't been fitted yet
+        """
+        assert self._fitted, "Model must be fitted first"
+        
+        X = X.to(self.device)
+        Y = Y.to(self.device)
+        X = _ensure_2d(X)
+        Y = _ensure_2d(Y)
+        
+        return self._compute_outlier_info(X, Y, outlier_threshold)
+
+    def get_fitting_summary(self) -> dict:
+        """Get summary of the fitting process
+        
+        Returns comprehensive information about the fitting process,
+        including convergence details and model parameters.
+        
+        Returns:
+            dict: Dictionary containing fitting summary with keys:
+                - 'robust_fitting': bool - whether robust fitting was used
+                - 'loss_function': str - loss function used
+                - 'converged': bool - whether fitting converged
+                - 'iterations': int - number of iterations
+                - 'final_param_change': float - final parameter change
+                - 'convergence_threshold': float - threshold used
+                - 'model_parameters': dict with model configuration
+                - 'iteration_history': list of iteration details
+                
+        Raises:
+            AssertionError: If the model hasn't been fitted yet
+        """
+        assert self._fitted, "Model must be fitted first"
+        
+        # Determine convergence
+        converged = True
+        final_param_change = 0.0
+        iterations = 0
+        
+        if hasattr(self, '_iteration_history') and self._iteration_history:
+            iterations = len(self._iteration_history)
+            final_param_change = self._iteration_history[-1]['parameter_change']
+            converged = final_param_change < self.convergence_threshold
+        elif self.robust_fitting:
+            converged = False  # Should have iteration history if robust fitting
+        
+        return {
+            'robust_fitting': self.robust_fitting,
+            'loss_function': self.loss_function if self.robust_fitting else 'none',
+            'converged': converged,
+            'iterations': iterations,
+            'final_param_change': final_param_change,
+            'convergence_threshold': self.convergence_threshold,
+            'max_iterations': self.max_iterations,
+            'model_parameters': {
+                'alpha': self.alpha,
+                'order': self.order,
+                'enforce_tps_kernel': self.enforce_tps_kernel,
+                'device': str(self.device),
+                'huber_threshold': self.huber_threshold,
+                'tukey_c': self.tukey_c
+            },
+            'iteration_history': self.get_iteration_history(),
+            'data_shape': {
+                'n_points': self.control_points.shape[0],
+                'n_dimensions': self.control_points.shape[1],
+                'n_outputs': self.parameters.shape[1] if self.parameters.numel() > 0 else 0
+            }
+        }
 
 
 def _ensure_2d(tensor: torch.Tensor) -> torch.Tensor:
