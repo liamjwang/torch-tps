@@ -6,9 +6,10 @@ This script demonstrates how robust fitting can handle outliers in spline interp
 and compares the performance with standard least squares fitting.
 """
 
-import torch
 import matplotlib.pyplot as plt
 import numpy as np
+import torch
+
 from torch_tps import ThinPlateSpline
 
 
@@ -16,10 +17,8 @@ def generate_test_data(n_points=100, n_outliers=10, noise_level=0.1, outlier_mag
     """Generate test data with known outliers"""
     torch.manual_seed(42)
     
-    # Generate clean underlying function: sin(x) + cos(y)
-    x = torch.linspace(-3, 3, n_points)
-    y = torch.linspace(-3, 3, n_points)
-    X = torch.stack([x, y], dim=1)
+    # Generate random points instead of regular grid to avoid singularity issues
+    X = torch.randn(n_points, 2) * 2.0  # Random points in [-4, 4] range
     
     # True function: sin(x) + cos(y)
     Y_true = torch.sin(X[:, 0:1]) + torch.cos(X[:, 1:2])

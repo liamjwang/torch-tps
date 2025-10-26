@@ -200,16 +200,22 @@ class ThinPlateSpline:
     def _fit_standard(self, phi: torch.Tensor, X_p: torch.Tensor, 
                      alpha_reg: torch.Tensor, Y: torch.Tensor) -> torch.Tensor:
         """Standard least squares fitting (original method)"""
+        n = phi.shape[0]
+        d_p = X_p.shape[1]
+        
+        # Add small regularization to prevent singularity
+        eps_reg = max(self.eps, 1e-8)
+        
         # Assemble system A P = B
-        # A = |K + alpha_reg, X_p|
-        #     |     X_p.T ,  0 |
+        # A = |K + alpha_reg + eps_reg*I, X_p|
+        #     |     X_p.T ,  eps_reg*I |
         A = torch.vstack(  # ((n + d_p), (n + d_p))
             [
                 torch.hstack(  # (n, (n + d_p))
-                    [phi + alpha_reg, X_p]
+                    [phi + alpha_reg + eps_reg * torch.eye(n, dtype=X_p.dtype, device=self.device), X_p]
                 ),
                 torch.hstack(  # (d_p, (n + d_p))
-                    [X_p.T, self.eps * torch.eye(X_p.shape[1], dtype=X_p.dtype, device=self.device)]
+                    [X_p.T, eps_reg * torch.eye(d_p, dtype=X_p.dtype, device=self.device)]
                 ),
             ]
         )
@@ -217,7 +223,7 @@ class ThinPlateSpline:
         # B = | Y |
         #     | 0 |
         B = torch.vstack(  # ((n + d_p), v)
-            [Y, torch.zeros((X_p.shape[1], Y.shape[1]), dtype=X_p.dtype, device=self.device)]
+            [Y, torch.zeros((d_p, Y.shape[1]), dtype=X_p.dtype, device=self.device)]
         )
 
         return torch.linalg.solve(A, B)  # pylint: disable=not-callable
