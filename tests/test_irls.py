@@ -68,7 +68,7 @@ class TestIRLS(unittest.TestCase):
 
     def test_loss_functions(self):
         """Test all available loss functions"""
-        loss_functions = ["huber", "tukey", "cauchy"]
+        loss_functions = ["huber", "tukey", "cauchy", "ransac"]
         
         for loss_func in loss_functions:
             with self.subTest(loss_function=loss_func):
@@ -86,6 +86,64 @@ class TestIRLS(unittest.TestCase):
                 # Should produce valid results
                 self.assertFalse(torch.isnan(Y_pred).any(), f"{loss_func} should not produce NaN")
                 self.assertFalse(torch.isinf(Y_pred).any(), f"{loss_func} should not produce Inf")
+
+    def test_ransac_functionality(self):
+        """Test RANSAC specific functionality"""
+        tps_ransac = ThinPlateSpline(
+            alpha=0.1,
+            order=2,
+            robust_fitting=True,
+            loss_function="ransac",
+            ransac_max_iterations=50,
+            ransac_threshold=0.5,
+            ransac_min_samples=8
+        )
+        
+        tps_ransac.fit(self.X, self.Y_outliers)
+        
+        # Test that RANSAC produces valid results
+        Y_pred = tps_ransac.transform(self.X)
+        self.assertFalse(torch.isnan(Y_pred).any(), "RANSAC should not produce NaN")
+        self.assertFalse(torch.isinf(Y_pred).any(), "RANSAC should not produce Inf")
+        
+        # Test iteration history
+        history = tps_ransac.get_iteration_history()
+        self.assertIsInstance(history, list, "RANSAC should have iteration history")
+        
+        # Test fitting summary
+        summary = tps_ransac.get_fitting_summary()
+        self.assertEqual(summary['loss_function'], 'ransac')
+        self.assertTrue(summary['robust_fitting'])
+        
+        # Test outlier analysis
+        analysis = tps_ransac.get_outlier_analysis(self.X, self.Y_outliers)
+        self.assertEqual(analysis['loss_function'], 'ransac')
+        self.assertIn('outlier_count', analysis)
+        self.assertIn('outlier_ratio', analysis)
+
+    def test_ransac_parameters(self):
+        """Test RANSAC parameter validation"""
+        # Test with custom parameters
+        tps = ThinPlateSpline(
+            alpha=0.1,
+            order=2,
+            robust_fitting=True,
+            loss_function="ransac",
+            ransac_max_iterations=100,
+            ransac_min_samples=10,
+            ransac_threshold=1.0,
+            ransac_stop_probability=0.95
+        )
+        
+        # Should be able to create and fit
+        tps.fit(self.X, self.Y_outliers)
+        self.assertTrue(tps._fitted)
+        
+        # Test parameter access
+        self.assertEqual(tps.ransac_max_iterations, 100)
+        self.assertEqual(tps.ransac_min_samples, 10)
+        self.assertEqual(tps.ransac_threshold, 1.0)
+        self.assertEqual(tps.ransac_stop_probability, 0.95)
 
     def test_outlier_detection(self):
         """Test outlier detection functionality"""

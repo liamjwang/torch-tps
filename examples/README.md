@@ -104,12 +104,27 @@ python examples/outlier_analysis_demo.py
 python examples/new_api_demo.py
 ```
 
+### 7. `ransac_demo.py`
+**Purpose**: Demonstrates RANSAC robust fitting
+
+**Features**:
+- Compares RANSAC with IRLS methods
+- Shows parameter sensitivity analysis
+- Demonstrates iteration process
+- Visualizes outlier detection performance
+
+**Usage**:
+```bash
+python examples/ransac_demo.py
+```
+
 ## Key Features Demonstrated
 
 ### Robust Loss Functions
 - **Huber**: `w(r) = min(1, threshold/|r|)` - Good balance of robustness and efficiency
 - **Tukey**: `w(r) = (1-(r/c)²)²` if |r|≤c, else 0 - Complete rejection of large outliers
 - **Cauchy**: `w(r) = 1/(1+r²)` - Smooth continuous weighting
+- **RANSAC**: Random sampling with consensus - Excellent for high outlier ratios
 
 ### Analysis Methods
 - `get_outlier_analysis()`: Detailed outlier detection and statistics
@@ -161,11 +176,21 @@ for outlier in analysis['outlier_info']:
           f"weight={outlier['mean_weight']:.3f}")
 ```
 
-### Outlier Analysis (Legacy API)
+### RANSAC Usage
 ```python
-# Legacy API still works
+# RANSAC robust fitting
+tps = ThinPlateSpline(
+    alpha=0.1,
+    order=2,
+    robust_fitting=True,
+    loss_function="ransac",
+    ransac_max_iterations=1000,
+    ransac_threshold=1.0,
+    ransac_min_samples=8
+)
+
 tps.fit(X, Y)
-analysis = tps.get_outlier_analysis(X, Y, outlier_threshold=0.5)
+Y_pred = tps.transform(X_test)
 ```
 
 ### Fitting Summary

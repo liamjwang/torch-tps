@@ -41,7 +41,7 @@ def compare_fitting_methods():
     
     # Generate test data
     X, Y_true, Y_noisy, Y_with_outliers, outlier_indices = generate_test_data(
-        n_points=80, n_outliers=15, noise_level=0.1, outlier_magnitude=2.5
+        n_points=80, n_outliers=15, noise_level=0.1, outlier_magnitude=2.5*10
     )
     
     print(f"Data points: {X.shape[0]}")

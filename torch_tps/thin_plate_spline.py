@@ -104,13 +104,17 @@ class ThinPlateSpline:
         device (torch.device): Torch device to run on (cuda for nvidia gpu)
             Default: cpu
         robust_fitting (bool): Enable robust fitting using Iterative Reweighted Least Squares (IRLS)
-            for outlier-resistant spline fitting. Default: False
-        loss_function (str): Robust loss function for IRLS. Options: "huber", "tukey", "cauchy"
+            or RANSAC for outlier-resistant spline fitting. Default: False
+        loss_function (str): Robust fitting method. Options: "huber", "tukey", "cauchy", "ransac"
             Default: "huber"
         max_iterations (int): Maximum number of IRLS iterations. Default: 50
         convergence_threshold (float): Convergence threshold for IRLS parameter changes. Default: 1e-6
         huber_threshold (float): Threshold parameter for Huber loss function. Default: 1.345
         tukey_c (float): Scale parameter for Tukey loss function. Default: 4.685
+        ransac_max_iterations (int): Maximum number of RANSAC iterations. Default: 1000
+        ransac_min_samples (int): Minimum number of samples for RANSAC. If None, auto-calculated. Default: None
+        ransac_threshold (float): Residual threshold for RANSAC inlier classification. Default: 1.0
+        ransac_stop_probability (float): Probability threshold for RANSAC early stopping. Default: 0.99
         parameters (torch.Tensor): All the parameters P = (W, C). Shape: (n + d_p, v)
         control_points (torch.Tensor): Control points fitted (the last X given to fit). Shape: (n, d)
         _iteration_history (list): History of IRLS iterations (only populated when robust_fitting=True)
@@ -120,7 +124,9 @@ class ThinPlateSpline:
 
     def __init__(self, alpha=0.0, order=2, enforce_tps_kernel=False, device="cpu", 
                  robust_fitting=False, loss_function="huber", max_iterations=50, 
-                 convergence_threshold=1e-6, huber_threshold=1.345, tukey_c=4.685) -> None:
+                 convergence_threshold=1e-6, huber_threshold=1.345, tukey_c=4.685,
+                 ransac_max_iterations=1000, ransac_min_samples=None, ransac_threshold=1.0,
+                 ransac_stop_probability=0.99) -> None:
         self._fitted = False
         self._polynomial_features = PolynomialFeatures(order - 1)
 
@@ -136,17 +142,24 @@ class ThinPlateSpline:
         self.convergence_threshold = convergence_threshold
         self.huber_threshold = huber_threshold
         self.tukey_c = tukey_c
+        
+        # RANSAC parameters
+        self.ransac_max_iterations = ransac_max_iterations
+        self.ransac_min_samples = ransac_min_samples
+        self.ransac_threshold = ransac_threshold
+        self.ransac_stop_probability = ransac_stop_probability
 
         self.parameters = torch.tensor([], dtype=torch.float32)
         self.control_points = torch.tensor([], dtype=torch.float32)
         self._alpha_per_axis = None  # Will be set during fit
         self._iteration_history = []  # Store iteration info for debugging
+        self._ransac_history = []  # Store RANSAC iteration info
 
     def fit(self, X: torch.Tensor, Y: torch.Tensor, return_outlier_info: bool = False) -> ThinPlateSpline | tuple[ThinPlateSpline, dict]:
         """Learn the non-linear elastic mapping f that matches Y given X
 
         It solves equation (2) to find the spline parameters. If robust_fitting=True,
-        uses Iterative Reweighted Least Squares (IRLS) for outlier-resistant fitting.
+        uses Iterative Reweighted Least Squares (IRLS) or RANSAC for outlier-resistant fitting.
 
         Args:
             X (torch.Tensor): Control points
@@ -183,9 +196,14 @@ class ThinPlateSpline:
         alpha_reg = self._compute_per_axis_regularization(X)
 
         if self.robust_fitting:
-            self.parameters, self._iteration_history = self._fit_robust(
-                phi, X_p, alpha_reg, Y
-            )
+            if self.loss_function == "ransac":
+                self.parameters, self._ransac_history = self._fit_ransac(
+                    phi, X_p, alpha_reg, Y, X
+                )
+            else:
+                self.parameters, self._iteration_history = self._fit_robust(
+                    phi, X_p, alpha_reg, Y
+                )
         else:
             self.parameters = self._fit_standard(phi, X_p, alpha_reg, Y)
             
@@ -294,6 +312,122 @@ class ThinPlateSpline:
             parameters = parameters_new
         
         return parameters, iteration_history
+
+    def _fit_ransac(self, phi: torch.Tensor, X_p: torch.Tensor, 
+                   alpha_reg: torch.Tensor, Y: torch.Tensor, X: torch.Tensor) -> tuple[torch.Tensor, list]:
+        """Robust fitting using RANSAC (Random Sample Consensus)"""
+        n, d_p = X_p.shape
+        v = Y.shape[1]
+        
+        # Determine minimum sample size
+        if self.ransac_min_samples is None:
+            # For TPS, we need at least d_p + 1 points (polynomial degree + 1)
+            min_samples = max(d_p + 1, 4)  # At least 4 points
+        else:
+            min_samples = self.ransac_min_samples
+        
+        min_samples = min(min_samples, n)  # Can't exceed total points
+        
+        best_parameters = None
+        best_inlier_count = 0
+        best_inlier_mask = None
+        ransac_history = []
+        
+        # Calculate theoretical maximum iterations
+        max_iterations = self.ransac_max_iterations
+        
+        for iteration in range(max_iterations):
+            # Randomly sample minimum number of points
+            sample_indices = torch.randperm(n, device=self.device)[:min_samples]
+            
+            # Extract sample
+            phi_sample = phi[sample_indices][:, sample_indices]
+            X_p_sample = X_p[sample_indices]
+            Y_sample = Y[sample_indices]
+            alpha_reg_sample = alpha_reg[sample_indices][:, sample_indices]
+            
+            try:
+                # Fit model on sample
+                parameters_sample = self._fit_standard(phi_sample, X_p_sample, alpha_reg_sample, Y_sample)
+                
+                # Evaluate model on all points
+                # Need to create a model with the sample parameters to predict on all points
+                temp_tps = ThinPlateSpline(alpha=self.alpha, order=self.order, device=self.device)
+                temp_tps.parameters = parameters_sample
+                temp_tps.control_points = X[sample_indices]  # Use sample control points
+                temp_tps._polynomial_features = self._polynomial_features  # Copy polynomial features
+                temp_tps._fitted = True
+                
+                Y_pred_all = temp_tps.transform(X)
+                residuals = torch.norm(Y - Y_pred_all, dim=1)  # (n,)
+                
+                # Count inliers
+                inlier_mask = residuals < self.ransac_threshold
+                inlier_count = inlier_mask.sum().item()
+                
+                # Store iteration info
+                iteration_info = {
+                    'iteration': iteration + 1,
+                    'sample_indices': sample_indices.cpu().tolist(),
+                    'inlier_count': inlier_count,
+                    'inlier_ratio': inlier_count / n,
+                    'max_residual': residuals.max().item(),
+                    'mean_residual': residuals.mean().item()
+                }
+                ransac_history.append(iteration_info)
+                
+                # Update best model
+                if inlier_count > best_inlier_count:
+                    best_inlier_count = inlier_count
+                    best_parameters = parameters_sample.clone()
+                    best_inlier_mask = inlier_mask.clone()
+                
+                # Early stopping based on probability
+                if inlier_count > 0:
+                    inlier_ratio = inlier_count / n
+                    if inlier_ratio > 0.5:  # If more than 50% inliers
+                        # Calculate probability of finding a better model
+                        prob_better = (1 - inlier_ratio ** min_samples) ** (iteration + 1)
+                        if prob_better < (1 - self.ransac_stop_probability):
+                            break
+                            
+            except Exception as e:
+                # If fitting fails on sample, continue to next iteration
+                continue
+        
+        # If no good model found, fall back to standard fitting
+        if best_parameters is None:
+            best_parameters = self._fit_standard(phi, X_p, alpha_reg, Y)
+            best_inlier_mask = torch.ones(n, dtype=torch.bool, device=self.device)
+            best_inlier_count = n
+        else:
+            # Always refit on full dataset for consistent parameter size
+            # Use the best inlier mask to weight the fitting
+            try:
+                # Create weighted system based on inlier mask
+                weights = best_inlier_mask.float().unsqueeze(1).expand_as(Y)
+                W_sqrt = torch.sqrt(weights)
+                
+                # Weight the data
+                Y_weighted = W_sqrt * Y
+                mean_weights_sqrt = W_sqrt.mean(dim=1, keepdim=True)
+                phi_weighted = phi * mean_weights_sqrt
+                X_p_weighted = X_p * mean_weights_sqrt
+                
+                # Fit with weighted system
+                eps_reg = max(self.eps, 1e-8)
+                A_weighted = torch.vstack([
+                    torch.hstack([phi_weighted + alpha_reg + eps_reg * torch.eye(n, dtype=X_p.dtype, device=self.device), X_p_weighted]),
+                    torch.hstack([X_p.T, eps_reg * torch.eye(d_p, dtype=X_p.dtype, device=self.device)])
+                ])
+                B_weighted = torch.vstack([Y_weighted, torch.zeros((d_p, v), dtype=X_p.dtype, device=self.device)])
+                
+                best_parameters = torch.linalg.solve(A_weighted, B_weighted)
+            except Exception:
+                # If weighted fitting fails, fall back to standard fitting
+                best_parameters = self._fit_standard(phi, X_p, alpha_reg, Y)
+        
+        return best_parameters, ransac_history
 
     def _predict_from_parameters(self, phi: torch.Tensor, X_p: torch.Tensor, 
                                parameters: torch.Tensor) -> torch.Tensor:
@@ -495,12 +629,22 @@ class ThinPlateSpline:
         # Compute residuals and weights
         Y_pred = self.transform(X)
         residuals = Y - Y_pred
-        weights = self._compute_robust_weights(residuals)
         
-        # Determine outliers based on weight threshold
-        mean_weights = weights.mean(dim=1)  # Average weight across output dimensions
-        outlier_mask = mean_weights < outlier_threshold
-        outlier_indices = torch.where(outlier_mask)[0].tolist()
+        if self.loss_function == "ransac":
+            # For RANSAC, outliers are determined by residual threshold
+            residual_norms = torch.norm(residuals, dim=1)
+            outlier_mask = residual_norms > self.ransac_threshold
+            outlier_indices = torch.where(outlier_mask)[0].tolist()
+            # Create binary weights (1 for inliers, 0 for outliers)
+            weights = (~outlier_mask).float().unsqueeze(1).expand_as(residuals)
+            mean_weights = weights.mean(dim=1)  # For RANSAC, this is binary (0 or 1)
+        else:
+            # For IRLS methods, use robust weights
+            weights = self._compute_robust_weights(residuals)
+            # Determine outliers based on weight threshold
+            mean_weights = weights.mean(dim=1)  # Average weight across output dimensions
+            outlier_mask = mean_weights < outlier_threshold
+            outlier_indices = torch.where(outlier_mask)[0].tolist()
         
         # Compute statistics
         weight_stats = {
@@ -553,14 +697,18 @@ class ThinPlateSpline:
         }
 
     def get_iteration_history(self) -> list:
-        """Get the history of IRLS iterations
+        """Get the history of iterations (IRLS or RANSAC)
         
         Returns:
             list: List of dictionaries containing iteration information.
-                Each dict contains: iteration, parameter_change, max_residual, mean_weight
+                For IRLS: iteration, parameter_change, max_residual, mean_weight
+                For RANSAC: iteration, sample_indices, inlier_count, inlier_ratio, max_residual, mean_residual
                 Empty list if robust_fitting=False or if fit() hasn't been called yet.
         """
-        return self._iteration_history.copy() if hasattr(self, '_iteration_history') else []
+        if self.loss_function == "ransac":
+            return self._ransac_history.copy() if hasattr(self, '_ransac_history') else []
+        else:
+            return self._iteration_history.copy() if hasattr(self, '_iteration_history') else []
 
     def get_outlier_weights(self, X: torch.Tensor, Y: torch.Tensor) -> torch.Tensor:
         """Get the robust weights for given data points
@@ -656,12 +804,20 @@ class ThinPlateSpline:
         final_param_change = 0.0
         iterations = 0
         
-        if hasattr(self, '_iteration_history') and self._iteration_history:
-            iterations = len(self._iteration_history)
-            final_param_change = self._iteration_history[-1]['parameter_change']
-            converged = final_param_change < self.convergence_threshold
-        elif self.robust_fitting:
-            converged = False  # Should have iteration history if robust fitting
+        if self.loss_function == "ransac":
+            if hasattr(self, '_ransac_history') and self._ransac_history:
+                iterations = len(self._ransac_history)
+                final_param_change = 0.0  # RANSAC doesn't track parameter changes
+                converged = True  # RANSAC always "converges" when it finds a good model
+            else:
+                converged = False
+        else:
+            if hasattr(self, '_iteration_history') and self._iteration_history:
+                iterations = len(self._iteration_history)
+                final_param_change = self._iteration_history[-1]['parameter_change']
+                converged = final_param_change < self.convergence_threshold
+            elif self.robust_fitting:
+                converged = False  # Should have iteration history if robust fitting
         
         return {
             'robust_fitting': self.robust_fitting,
