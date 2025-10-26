@@ -7,6 +7,8 @@ method for Thin Plate Splines, comparing it with standard least squares and
 other robust methods.
 """
 
+import time
+
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
@@ -193,6 +195,169 @@ def demonstrate_ransac_iteration_process():
               f"{X.shape[0] - final_iter['inlier_count']} outliers detected")
 
 
+def timing_comparison():
+    """Compare timing performance of different methods on larger datasets"""
+    print("\n=== Timing Performance Comparison ===")
+    
+    # Generate larger dataset
+    n_points = 1000
+    n_outliers = 150  # 15% outliers
+    noise_level = 0.1
+    outlier_magnitude = 2.0
+    
+    print(f"Testing on {n_points} points with {n_outliers} outliers")
+    print("Running each method 10 times for reliable timing...")
+    
+    # Define methods to test
+    methods = {
+        'Standard': ThinPlateSpline(alpha=0.1, order=2, robust_fitting=False),
+        'Huber IRLS': ThinPlateSpline(
+            alpha=0.1, order=2, robust_fitting=True, 
+            loss_function="huber", max_iterations=30
+        ),
+        'Tukey IRLS': ThinPlateSpline(
+            alpha=0.1, order=2, robust_fitting=True, 
+            loss_function="tukey", max_iterations=30
+        ),
+        'RANSAC (fast)': ThinPlateSpline(
+            alpha=0.1, order=2, robust_fitting=True, 
+            loss_function="ransac", ransac_max_iterations=100,
+            ransac_threshold=1.0, ransac_min_samples=10
+        ),
+        'RANSAC (thorough)': ThinPlateSpline(
+            alpha=0.1, order=2, robust_fitting=True, 
+            loss_function="ransac", ransac_max_iterations=500,
+            ransac_threshold=0.8, ransac_min_samples=15
+        )
+    }
+    
+    timing_results = {}
+    n_runs = 10
+    
+    for method_name, tps_template in methods.items():
+        print(f"\nTesting {method_name}...")
+        times = []
+        
+        for run in range(n_runs):
+            # Generate fresh data for each run
+            X, Y_true, Y_noisy, Y_with_outliers, _ = generate_test_data(
+                n_points=n_points, n_outliers=n_outliers, 
+                noise_level=noise_level, outlier_magnitude=outlier_magnitude
+            )
+            
+            # Create fresh instance for each run
+            tps = ThinPlateSpline(
+                alpha=tps_template.alpha,
+                order=tps_template.order,
+                robust_fitting=tps_template.robust_fitting,
+                loss_function=tps_template.loss_function,
+                max_iterations=tps_template.max_iterations,
+                ransac_max_iterations=tps_template.ransac_max_iterations,
+                ransac_threshold=tps_template.ransac_threshold,
+                ransac_min_samples=tps_template.ransac_min_samples
+            )
+            
+            # Time the fitting
+            start_time = time.time()
+            tps.fit(X, Y_with_outliers)
+            end_time = time.time()
+            
+            times.append(end_time - start_time)
+            
+            if run == 0:  # Get performance metrics from first run
+                Y_pred = tps.transform(X)
+                mse_true = torch.mean((Y_pred - Y_true) ** 2).item()
+                
+                outlier_count = 0
+                if tps.robust_fitting:
+                    if tps.loss_function == "ransac":
+                        history = tps.get_iteration_history()
+                        if history:
+                            best_iter = max(history, key=lambda x: x['inlier_count'])
+                            outlier_count = n_points - best_iter['inlier_count']
+                    else:
+                        analysis = tps.get_outlier_analysis(X, Y_with_outliers)
+                        outlier_count = analysis['outlier_count']
+        
+        # Calculate timing statistics
+        times = np.array(times)
+        timing_results[method_name] = {
+            'mean_time': np.mean(times),
+            'std_time': np.std(times),
+            'min_time': np.min(times),
+            'max_time': np.max(times),
+            'mse_true': mse_true,
+            'outlier_count': outlier_count
+        }
+        
+        print(f"  Mean time: {timing_results[method_name]['mean_time']:.3f}s ± {timing_results[method_name]['std_time']:.3f}s")
+        print(f"  Range: {timing_results[method_name]['min_time']:.3f}s - {timing_results[method_name]['max_time']:.3f}s")
+        print(f"  MSE (vs true): {timing_results[method_name]['mse_true']:.4f}")
+        print(f"  Detected outliers: {timing_results[method_name]['outlier_count']}")
+    
+    # Create timing comparison plot
+    print("\nCreating timing comparison visualization...")
+    
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 6))
+    
+    # Timing comparison
+    method_names = list(timing_results.keys())
+    mean_times = [timing_results[method]['mean_time'] for method in method_names]
+    std_times = [timing_results[method]['std_time'] for method in method_names]
+    
+    bars1 = ax1.bar(method_names, mean_times, yerr=std_times, 
+                   color=['skyblue', 'lightgreen', 'lightcoral', 'gold', 'plum'], 
+                   alpha=0.7, capsize=5)
+    ax1.set_ylabel('Time (seconds)')
+    ax1.set_title('Fitting Time Comparison\n(1000 points, 10 runs)')
+    ax1.tick_params(axis='x', rotation=45)
+    ax1.set_yscale('log')  # Log scale for better visualization
+    
+    # Add value labels on bars
+    for bar, mean_time, std_time in zip(bars1, mean_times, std_times):
+        ax1.text(bar.get_x() + bar.get_width()/2, bar.get_height() * 1.1,
+                f'{mean_time:.2f}s\n±{std_time:.2f}s', 
+                ha='center', va='bottom', fontsize=9)
+    
+    # Performance vs Time scatter plot
+    mse_values = [timing_results[method]['mse_true'] for method in method_names]
+    outlier_counts = [timing_results[method]['outlier_count'] for method in method_names]
+    
+    scatter = ax2.scatter(mean_times, mse_values, s=100, alpha=0.7, 
+                        c=outlier_counts, cmap='viridis')
+    
+    # Add method labels
+    for i, method in enumerate(method_names):
+        ax2.annotate(method, (mean_times[i], mse_values[i]), 
+                    xytext=(5, 5), textcoords='offset points', fontsize=9)
+    
+    ax2.set_xlabel('Mean Fitting Time (seconds)')
+    ax2.set_ylabel('MSE vs True Function')
+    ax2.set_title('Performance vs Speed Trade-off')
+    ax2.set_xscale('log')
+    ax2.set_yscale('log')
+    ax2.grid(True, alpha=0.3)
+    
+    # Add colorbar for outlier count
+    cbar = plt.colorbar(scatter, ax=ax2)
+    cbar.set_label('Detected Outliers')
+    
+    plt.tight_layout()
+    plt.show()
+    
+    # Print summary
+    print("\n=== Timing Summary ===")
+    fastest_method = min(timing_results.keys(), key=lambda x: timing_results[x]['mean_time'])
+    best_accuracy = min(timing_results.keys(), key=lambda x: timing_results[x]['mse_true'])
+    most_outliers = max(timing_results.keys(), key=lambda x: timing_results[x]['outlier_count'])
+    
+    print(f"Fastest method: {fastest_method} ({timing_results[fastest_method]['mean_time']:.3f}s)")
+    print(f"Best accuracy: {best_accuracy} (MSE: {timing_results[best_accuracy]['mse_true']:.4f})")
+    print(f"Most outlier detection: {most_outliers} ({timing_results[most_outliers]['outlier_count']} outliers)")
+    
+    return timing_results
+
+
 def visualize_results(results, X, Y_true, Y_with_outliers, true_outlier_indices):
     """Create visualizations comparing different methods"""
     print("\nCreating visualizations...")
@@ -299,6 +464,9 @@ def main():
     # Show iteration process
     demonstrate_ransac_iteration_process()
     
+    # Timing performance comparison
+    timing_results = timing_comparison()
+    
     # Create visualizations
     visualize_results(results, X, Y_true, Y_with_outliers, true_outlier_indices)
     
@@ -308,6 +476,7 @@ def main():
     print("- Threshold parameter significantly affects outlier detection")
     print("- RANSAC may require more iterations than IRLS methods")
     print("- Different methods work better for different outlier patterns")
+    print("- Timing performance varies significantly between methods")
 
 
 if __name__ == "__main__":
