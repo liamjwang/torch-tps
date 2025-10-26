@@ -103,13 +103,24 @@ class ThinPlateSpline:
             Default: False
         device (torch.device): Torch device to run on (cuda for nvidia gpu)
             Default: cpu
+        robust_fitting (bool): Enable robust fitting using Iterative Reweighted Least Squares (IRLS)
+            for outlier-resistant spline fitting. Default: False
+        loss_function (str): Robust loss function for IRLS. Options: "huber", "tukey", "cauchy"
+            Default: "huber"
+        max_iterations (int): Maximum number of IRLS iterations. Default: 50
+        convergence_threshold (float): Convergence threshold for IRLS parameter changes. Default: 1e-6
+        huber_threshold (float): Threshold parameter for Huber loss function. Default: 1.345
+        tukey_c (float): Scale parameter for Tukey loss function. Default: 4.685
         parameters (torch.Tensor): All the parameters P = (W, C). Shape: (n + d_p, v)
         control_points (torch.Tensor): Control points fitted (the last X given to fit). Shape: (n, d)
+        _iteration_history (list): History of IRLS iterations (only populated when robust_fitting=True)
     """
 
     eps = 0  # Relaxed orthogonality constraints by setting it to 1e-6 ?
 
-    def __init__(self, alpha=0.0, order=2, enforce_tps_kernel=False, device="cpu") -> None:
+    def __init__(self, alpha=0.0, order=2, enforce_tps_kernel=False, device="cpu", 
+                 robust_fitting=False, loss_function="huber", max_iterations=50, 
+                 convergence_threshold=1e-6, huber_threshold=1.345, tukey_c=4.685) -> None:
         self._fitted = False
         self._polynomial_features = PolynomialFeatures(order - 1)
 
@@ -117,15 +128,25 @@ class ThinPlateSpline:
         self.order = order
         self.enforce_tps_kernel = enforce_tps_kernel
         self.device = torch.device(device)
+        
+        # IRLS parameters
+        self.robust_fitting = robust_fitting
+        self.loss_function = loss_function
+        self.max_iterations = max_iterations
+        self.convergence_threshold = convergence_threshold
+        self.huber_threshold = huber_threshold
+        self.tukey_c = tukey_c
 
         self.parameters = torch.tensor([], dtype=torch.float32)
         self.control_points = torch.tensor([], dtype=torch.float32)
         self._alpha_per_axis = None  # Will be set during fit
+        self._iteration_history = []  # Store iteration info for debugging
 
     def fit(self, X: torch.Tensor, Y: torch.Tensor) -> ThinPlateSpline:
         """Learn the non-linear elastic mapping f that matches Y given X
 
-        It solves equation (2) to find the spline parameters.
+        It solves equation (2) to find the spline parameters. If robust_fitting=True,
+        uses Iterative Reweighted Least Squares (IRLS) for outlier-resistant fitting.
 
         Args:
             X (torch.Tensor): Control points
@@ -157,6 +178,19 @@ class ThinPlateSpline:
         # Compute per-axis regularization weights
         alpha_reg = self._compute_per_axis_regularization(X)
 
+        if self.robust_fitting:
+            self.parameters, self._iteration_history = self._fit_robust(
+                phi, X_p, alpha_reg, Y
+            )
+        else:
+            self.parameters = self._fit_standard(phi, X_p, alpha_reg, Y)
+            
+        self._fitted = True
+        return self
+
+    def _fit_standard(self, phi: torch.Tensor, X_p: torch.Tensor, 
+                     alpha_reg: torch.Tensor, Y: torch.Tensor) -> torch.Tensor:
+        """Standard least squares fitting (original method)"""
         # Assemble system A P = B
         # A = |K + alpha_reg, X_p|
         #     |     X_p.T ,  0 |
@@ -166,7 +200,7 @@ class ThinPlateSpline:
                     [phi + alpha_reg, X_p]
                 ),
                 torch.hstack(  # (d_p, (n + d_p))
-                    [X_p.T, self.eps * torch.eye(X_p.shape[1], dtype=X.dtype, device=self.device)]
+                    [X_p.T, self.eps * torch.eye(X_p.shape[1], dtype=X_p.dtype, device=self.device)]
                 ),
             ]
         )
@@ -174,13 +208,88 @@ class ThinPlateSpline:
         # B = | Y |
         #     | 0 |
         B = torch.vstack(  # ((n + d_p), v)
-            [Y, torch.zeros((X_p.shape[1], Y.shape[1]), dtype=X.dtype, device=self.device)]
+            [Y, torch.zeros((X_p.shape[1], Y.shape[1]), dtype=X_p.dtype, device=self.device)]
         )
 
-        self.parameters = torch.linalg.solve(A, B)  # pylint: disable=not-callable
-        self._fitted = True
+        return torch.linalg.solve(A, B)  # pylint: disable=not-callable
 
-        return self
+    def _fit_robust(self, phi: torch.Tensor, X_p: torch.Tensor, 
+                   alpha_reg: torch.Tensor, Y: torch.Tensor) -> tuple[torch.Tensor, list]:
+        """Robust fitting using Iterative Reweighted Least Squares (IRLS)"""
+        n, d_p = X_p.shape
+        v = Y.shape[1]
+        
+        # Initialize with standard least squares
+        parameters = self._fit_standard(phi, X_p, alpha_reg, Y)
+        iteration_history = []
+        
+        for iteration in range(self.max_iterations):
+            # Compute residuals
+            Y_pred = self._predict_from_parameters(phi, X_p, parameters)
+            residuals = Y - Y_pred  # (n, v)
+            
+            # Compute robust weights
+            weights = self._compute_robust_weights(residuals)  # (n, v)
+            
+            # Compute weighted system: W A P = W B
+            # where W is diagonal with weights for each data point
+            W_sqrt = torch.sqrt(weights)  # (n, v)
+            
+            # Weight the data points
+            Y_weighted = W_sqrt * Y  # (n, v)
+            
+            # Weight the radial basis function matrix
+            phi_weighted = phi * W_sqrt.mean(dim=1, keepdim=True)  # (n, n)
+            
+            # Weight the polynomial features
+            X_p_weighted = X_p * W_sqrt.mean(dim=1, keepdim=True)  # (n, d_p)
+            
+            # Assemble weighted system
+            A_weighted = torch.vstack(
+                [
+                    torch.hstack([phi_weighted + alpha_reg, X_p_weighted]),
+                    torch.hstack([X_p.T, self.eps * torch.eye(d_p, dtype=X_p.dtype, device=self.device)])
+                ]
+            )
+            
+            B_weighted = torch.vstack(
+                [Y_weighted, torch.zeros((d_p, v), dtype=X_p.dtype, device=self.device)]
+            )
+            
+            # Solve weighted system
+            parameters_new = torch.linalg.solve(A_weighted, B_weighted)
+            
+            # Check convergence
+            param_change = torch.norm(parameters_new - parameters) / (torch.norm(parameters) + 1e-8)
+            
+            iteration_info = {
+                'iteration': iteration + 1,
+                'parameter_change': param_change.item(),
+                'max_residual': torch.max(torch.abs(residuals)).item(),
+                'mean_weight': torch.mean(weights).item()
+            }
+            iteration_history.append(iteration_info)
+            
+            if param_change < self.convergence_threshold:
+                break
+                
+            parameters = parameters_new
+        
+        return parameters, iteration_history
+
+    def _predict_from_parameters(self, phi: torch.Tensor, X_p: torch.Tensor, 
+                               parameters: torch.Tensor) -> torch.Tensor:
+        """Predict Y values from parameters without using transform method"""
+        n, d_p = X_p.shape
+        n_params, v = parameters.shape
+        
+        # Split parameters into RBF weights and polynomial coefficients
+        W = parameters[:n]  # (n, v)
+        C = parameters[n:]  # (d_p, v)
+        
+        # Compute prediction: Y = phi @ W + X_p @ C
+        Y_pred = phi @ W + X_p @ C
+        return Y_pred
 
     def transform(self, X: torch.Tensor) -> torch.Tensor:
         """Apply the mapping to X (interpolate)
@@ -294,6 +403,113 @@ class ThinPlateSpline:
         weighted_alpha = (self._alpha_per_axis * axis_weights).sum()  # scalar
         
         return weighted_alpha * torch.eye(n, dtype=X.dtype, device=self.device)
+
+    def _compute_robust_weights(self, residuals: torch.Tensor) -> torch.Tensor:
+        """Compute robust weights based on residuals using the specified loss function
+        
+        Args:
+            residuals: Residuals of shape (n, v)
+            
+        Returns:
+            torch.Tensor: Weights of shape (n, v)
+        """
+        abs_residuals = torch.abs(residuals)
+        
+        if self.loss_function == "huber":
+            return self._huber_weights(abs_residuals)
+        elif self.loss_function == "tukey":
+            return self._tukey_weights(abs_residuals)
+        elif self.loss_function == "cauchy":
+            return self._cauchy_weights(abs_residuals)
+        else:
+            raise ValueError(f"Unknown loss function: {self.loss_function}")
+    
+    def _huber_weights(self, abs_residuals: torch.Tensor) -> torch.Tensor:
+        """Compute Huber weights
+        
+        w(r) = min(1, threshold / |r|)
+        
+        Args:
+            abs_residuals: Absolute residuals
+            
+        Returns:
+            torch.Tensor: Huber weights
+        """
+        threshold = self.huber_threshold
+        weights = torch.minimum(torch.ones_like(abs_residuals), 
+                               threshold / (abs_residuals + 1e-8))
+        return weights
+    
+    def _tukey_weights(self, abs_residuals: torch.Tensor) -> torch.Tensor:
+        """Compute Tukey (bisquare) weights
+        
+        w(r) = (1 - (r/c)^2)^2 if |r| <= c, else 0
+        
+        Args:
+            abs_residuals: Absolute residuals
+            
+        Returns:
+            torch.Tensor: Tukey weights
+        """
+        c = self.tukey_c
+        ratio = abs_residuals / c
+        weights = torch.where(ratio <= 1.0, 
+                             (1 - ratio**2)**2, 
+                             torch.zeros_like(abs_residuals))
+        return weights
+    
+    def _cauchy_weights(self, abs_residuals: torch.Tensor) -> torch.Tensor:
+        """Compute Cauchy weights
+        
+        w(r) = 1 / (1 + r^2)
+        
+        Args:
+            abs_residuals: Absolute residuals
+            
+        Returns:
+            torch.Tensor: Cauchy weights
+        """
+        return 1.0 / (1.0 + abs_residuals**2)
+
+    def get_iteration_history(self) -> list:
+        """Get the history of IRLS iterations
+        
+        Returns:
+            list: List of dictionaries containing iteration information.
+                Each dict contains: iteration, parameter_change, max_residual, mean_weight
+                Empty list if robust_fitting=False or if fit() hasn't been called yet.
+        """
+        return self._iteration_history.copy() if hasattr(self, '_iteration_history') else []
+
+    def get_outlier_weights(self, X: torch.Tensor, Y: torch.Tensor) -> torch.Tensor:
+        """Get the robust weights for given data points
+        
+        This method computes the weights that would be assigned to each data point
+        if robust fitting were used. Useful for identifying outliers.
+        
+        Args:
+            X (torch.Tensor): Control points. Shape: (n, d)
+            Y (torch.Tensor): Values. Shape: (n, v)
+            
+        Returns:
+            torch.Tensor: Weights for each data point. Shape: (n, v)
+            
+        Raises:
+            AssertionError: If the model hasn't been fitted yet
+        """
+        assert self._fitted, "Model must be fitted first"
+        
+        X = X.to(self.device)
+        Y = Y.to(self.device)
+        X = _ensure_2d(X)
+        Y = _ensure_2d(Y)
+        
+        # Compute residuals using current model
+        Y_pred = self.transform(X)
+        residuals = Y - Y_pred
+        
+        # Compute robust weights
+        return self._compute_robust_weights(residuals)
 
 
 def _ensure_2d(tensor: torch.Tensor) -> torch.Tensor:
