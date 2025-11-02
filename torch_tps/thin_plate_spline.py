@@ -152,6 +152,7 @@ class ThinPlateSpline:
         self.parameters = torch.tensor([], dtype=torch.float32)
         self.control_points = torch.tensor([], dtype=torch.float32)
         self._alpha_per_axis = None  # Will be set during fit
+        self._alpha_scaling = None  # Scaling factors for per-axis regularization
         self._iteration_history = []  # Store iteration info for debugging
         self._ransac_history = []  # Store RANSAC iteration info
 
@@ -186,7 +187,18 @@ class ThinPlateSpline:
         # Validate and process alpha parameter
         self._alpha_per_axis = self._process_alpha_parameter(self.alpha, d)
 
-        # Compute radial distances
+        # Compute scaling factors for per-axis regularization
+        # For per-axis regularization, we scale coordinates inversely by sqrt(alpha)
+        # Higher alpha = more regularization = less influence from that axis
+        if torch.all(self._alpha_per_axis == self._alpha_per_axis[0]):
+            # Uniform alpha - no scaling needed
+            self._alpha_scaling = None
+        else:
+            # Per-axis alpha - compute scaling factors (1/sqrt(alpha))
+            # Add small epsilon to avoid division by zero
+            self._alpha_scaling = 1.0 / torch.sqrt(self._alpha_per_axis + 1e-8)
+        
+        # Compute radial distances (with per-axis scaling if applicable)
         phi = self._radial_distance(X)  # (n, n) (phi = K(X))
 
         # Polynomial expansion
@@ -356,6 +368,8 @@ class ThinPlateSpline:
                 temp_tps.parameters = parameters_sample
                 temp_tps.control_points = X[sample_indices]  # Use sample control points
                 temp_tps._polynomial_features = self._polynomial_features  # Copy polynomial features
+                temp_tps._alpha_per_axis = self._alpha_per_axis  # Copy alpha per axis
+                temp_tps._alpha_scaling = self._alpha_scaling  # Copy alpha scaling
                 temp_tps._fitted = True
                 
                 Y_pred_all = temp_tps.transform(X)
@@ -484,8 +498,17 @@ class ThinPlateSpline:
             torch.Tensor: The RBF evaluated for each point from a control point (K(X))
                 Shape: (n', n)
         """
+        # Apply per-axis scaling if applicable
+        if self._alpha_scaling is not None:
+            # Scale coordinates by per-axis factors (higher alpha = less influence)
+            X_scaled = X * self._alpha_scaling.unsqueeze(0)  # (n', d)
+            control_scaled = self.control_points * self._alpha_scaling.unsqueeze(0)  # (n, d)
+        else:
+            X_scaled = X
+            control_scaled = self.control_points
+        
         # Don't use mm for euclid dist, lots of imprecision comes from it (Will be a bit slower)
-        dist = torch.cdist(X, self.control_points, compute_mode="donot_use_mm_for_euclid_dist")
+        dist = torch.cdist(X_scaled, control_scaled, compute_mode="donot_use_mm_for_euclid_dist")
 
         power = self.order * 2 - self.control_points.shape[-1]
 
@@ -527,9 +550,9 @@ class ThinPlateSpline:
     def _compute_per_axis_regularization(self, X: torch.Tensor) -> torch.Tensor:
         """Compute per-axis regularization matrix
         
-        For per-axis alpha, we compute a weighted regularization where each control point
-        gets a regularization weight based on the variance of each axis in the dataset.
-        This approximates per-axis regularization for the isotropic RBF.
+        For per-axis alpha, we apply regularization through coordinate scaling in the
+        RBF distance computation. Here we compute the diagonal regularization term
+        which is applied uniformly. The per-axis effect comes from the coordinate scaling.
         
         Args:
             X: Control points of shape (n, d)
@@ -544,17 +567,12 @@ class ThinPlateSpline:
             alpha_value = self._alpha_per_axis[0]
             return alpha_value * torch.eye(n, dtype=X.dtype, device=self.device)
         
-        # Per-axis regularization: weight by axis variance
-        # Compute variance for each axis
-        axis_var = torch.var(X, dim=0)  # (d,)
+        # For per-axis alpha, the main effect comes from coordinate scaling in _radial_distance
+        # Here we use a geometric mean of alpha values for the diagonal regularization
+        # This ensures the regularization strength reflects all axes
+        alpha_mean = torch.prod(self._alpha_per_axis) ** (1.0 / d)
         
-        # Normalize variances to sum to 1
-        axis_weights = axis_var / (axis_var.sum() + 1e-8)  # (d,)
-        
-        # Weight alpha values by axis importance
-        weighted_alpha = (self._alpha_per_axis * axis_weights).sum()  # scalar
-        
-        return weighted_alpha * torch.eye(n, dtype=X.dtype, device=self.device)
+        return alpha_mean * torch.eye(n, dtype=X.dtype, device=self.device)
 
     def _compute_robust_weights(self, residuals: torch.Tensor) -> torch.Tensor:
         """Compute robust weights based on residuals using the specified loss function
