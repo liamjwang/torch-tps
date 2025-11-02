@@ -156,7 +156,105 @@ class ThinPlateSpline:
         self._iteration_history = []  # Store iteration info for debugging
         self._ransac_history = []  # Store RANSAC iteration info
 
-    def fit(self, X: torch.Tensor, Y: torch.Tensor, return_outlier_info: bool = False) -> ThinPlateSpline | tuple[ThinPlateSpline, dict]:
+    def fit_temporal(self, X: torch.Tensor, Y: torch.Tensor, temporal_beta: float = 1.0) -> ThinPlateSpline:
+        """Learn non-linear elastic mapping with temporal smoothness regularization
+        
+        Fits TPS to temporal sequence of data with additional penalty on parameter changes
+        between consecutive frames. This enforces temporal coherence in the deformations.
+        
+        Args:
+            X (torch.Tensor): Control points for each frame
+                Shape: (T, n, d) where T is number of frames
+            Y (torch.Tensor): Values for these control points at each frame
+                Shape: (T, n, v)
+            temporal_beta (float): Temporal regularization strength
+                Higher values enforce more smoothness between frames
+                
+        Returns:
+            ThinPlateSpline: self with parameters shape (T, n+d_p, v)
+        """
+        X = X.to(self.device)
+        Y = Y.to(self.device)
+        
+        T, n, d = X.shape
+        v = Y.shape[2]
+        
+        # Store control points (use first frame as reference)
+        self.control_points = X[0]
+        
+        # Validate and process alpha parameter
+        self._alpha_per_axis = self._process_alpha_parameter(self.alpha, d)
+        
+        # Compute scaling factors
+        if torch.all(self._alpha_per_axis == self._alpha_per_axis[0]):
+            self._alpha_scaling = None
+        else:
+            self._alpha_scaling = 1.0 / torch.sqrt(self._alpha_per_axis + 1e-8)
+        
+        # Polynomial features
+        self._polynomial_features.fit(X[0])
+        d_p = self._polynomial_features.transform(X[0]).shape[1]
+        
+        # Build coupled system for all frames
+        # For each frame t: A_t P_t = B_t
+        # Plus temporal coupling: β * ||P_t - P_{t-1}||²
+        
+        block_size = n + d_p
+        total_size = T * block_size
+        
+        # Initialize large coupled system
+        A_coupled = torch.zeros((total_size, total_size), dtype=torch.float32, device=self.device)
+        B_coupled = torch.zeros((total_size, v), dtype=torch.float32, device=self.device)
+        
+        eps_reg = max(self.eps, 1e-8)
+        
+        for t in range(T):
+            # Compute per-frame system matrices
+            phi_t = self._radial_distance(X[t])  # (n, n)
+            X_p_t = self._polynomial_features.transform(X[t])  # (n, d_p)
+            alpha_reg_t = self._compute_per_axis_regularization(X[t])
+            
+            # Standard TPS system for frame t
+            A_t = torch.vstack([
+                torch.hstack([phi_t + alpha_reg_t + eps_reg * torch.eye(n, dtype=torch.float32, device=self.device), X_p_t]),
+                torch.hstack([X_p_t.T, eps_reg * torch.eye(d_p, dtype=torch.float32, device=self.device)])
+            ])
+            
+            B_t = torch.vstack([Y[t], torch.zeros((d_p, v), dtype=torch.float32, device=self.device)])
+            
+            # Place in coupled system
+            start_idx = t * block_size
+            end_idx = (t + 1) * block_size
+            A_coupled[start_idx:end_idx, start_idx:end_idx] = A_t
+            B_coupled[start_idx:end_idx] = B_t
+            
+            # Add temporal coupling to adjacent frames
+            if t > 0:
+                # Penalize ||P_t - P_{t-1}||²
+                # This adds temporal_beta * I to both diagonal blocks and -temporal_beta * I to off-diagonals
+                prev_start = (t - 1) * block_size
+                prev_end = t * block_size
+                
+                # Add to current frame's block
+                A_coupled[start_idx:end_idx, start_idx:end_idx] += temporal_beta * torch.eye(block_size, dtype=torch.float32, device=self.device)
+                # Add to previous frame's block
+                A_coupled[prev_start:prev_end, prev_start:prev_end] += temporal_beta * torch.eye(block_size, dtype=torch.float32, device=self.device)
+                # Coupling terms
+                A_coupled[start_idx:end_idx, prev_start:prev_end] -= temporal_beta * torch.eye(block_size, dtype=torch.float32, device=self.device)
+                A_coupled[prev_start:prev_end, start_idx:end_idx] -= temporal_beta * torch.eye(block_size, dtype=torch.float32, device=self.device)
+        
+        # Solve coupled system
+        P_coupled = torch.linalg.solve(A_coupled, B_coupled)
+        
+        # Reshape to (T, block_size, v)
+        self.parameters = P_coupled.reshape(T, block_size, v)
+        self._fitted = True
+        
+        return self
+
+    def fit(self, X: torch.Tensor, Y: torch.Tensor, return_outlier_info: bool = False, 
+            trajectory_smoothness: float = 0.0, Y_temporal: torch.Tensor = None, 
+            current_frame: int = None) -> ThinPlateSpline | tuple[ThinPlateSpline, dict]:
         """Learn the non-linear elastic mapping f that matches Y given X
 
         It solves equation (2) to find the spline parameters. If robust_fitting=True,
@@ -169,6 +267,12 @@ class ThinPlateSpline:
                 Shape: (n, v)
             return_outlier_info (bool): If True, returns tuple of (self, outlier_info).
                 If False, returns just self. Default: False
+            trajectory_smoothness (float): Temporal smoothness penalty for trajectories.
+                If > 0, requires Y_temporal and current_frame. Default: 0.0
+            Y_temporal (torch.Tensor): Temporal sequence of Y values for all frames.
+                Shape: (T, n, v). Required if trajectory_smoothness > 0. Default: None
+            current_frame (int): Index of current frame in Y_temporal.
+                Required if trajectory_smoothness > 0. Default: None
 
         Returns:
             ThinPlateSpline | tuple[ThinPlateSpline, dict]: 
@@ -206,6 +310,39 @@ class ThinPlateSpline:
 
         # Compute per-axis regularization weights
         alpha_reg = self._compute_per_axis_regularization(X)
+        
+        # Add trajectory smoothness regularization if requested
+        if trajectory_smoothness > 0 and Y_temporal is not None and current_frame is not None:
+            Y_temporal = Y_temporal.to(self.device)
+            T = Y_temporal.shape[0]
+            v = Y.shape[1]
+            
+            # Compute trajectory acceleration penalty: ||Y(t+1) - 2*Y(t) + Y(t-1)||²
+            # Add this as a soft constraint to the fitting objective
+            trajectory_penalty = torch.zeros((n, v), dtype=torch.float32, device=self.device)
+            
+            if 0 < current_frame < T - 1:
+                # Central difference for acceleration
+                Y_prev = Y_temporal[current_frame - 1]
+                Y_curr = Y
+                Y_next = Y_temporal[current_frame + 1]
+                trajectory_accel = Y_next - 2 * Y_curr + Y_prev
+                
+                # Add penalty to target values (pull towards smooth trajectory)
+                # This effectively modifies the fitting objective
+                Y = Y - (trajectory_smoothness / (1 + trajectory_smoothness)) * trajectory_accel
+            elif current_frame == 0 and T > 1:
+                # Forward difference at start
+                Y_curr = Y
+                Y_next = Y_temporal[current_frame + 1]
+                trajectory_diff = Y_next - Y_curr
+                Y = Y - (trajectory_smoothness / (2 + trajectory_smoothness)) * trajectory_diff
+            elif current_frame == T - 1 and T > 1:
+                # Backward difference at end
+                Y_prev = Y_temporal[current_frame - 1]
+                Y_curr = Y
+                trajectory_diff = Y_curr - Y_prev
+                Y = Y - (trajectory_smoothness / (2 + trajectory_smoothness)) * trajectory_diff
 
         if self.robust_fitting:
             if self.loss_function == "ransac":
